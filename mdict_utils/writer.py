@@ -8,6 +8,9 @@ import functools
 import locale
 import deflate
 import datetime
+import io
+import zlib
+from collections import OrderedDict
 from html import escape
 from multiprocessing import cpu_count, Pool
 from tqdm import tqdm
@@ -18,6 +21,49 @@ from .base.writemdict import MDictWriter as MDictWriterBase, \
 
 
 MDICT_OBJ = {}
+
+# Block-gzip source text: a .txt source may be a series of gzip members, each holding whole records and naming
+# its own length in an 'MX' extra field (so the file is still a valid .gz). A record's pos is then
+# (member offset << 32) + its offset inside the decompressed member. GZ_BLOCKS tells callers this packer reads them.
+GZ_BLOCKS = 1
+_GZ_SHIFT = 32
+_GZ_CACHE = OrderedDict()   # (path, member offset) -> decompressed member; a few per process
+_GZ_CACHE_MAX = 64
+_GZ_KIND = {}
+
+
+def is_gz_blocks(path):
+    kind = _GZ_KIND.get(path)
+    if kind is None:
+        with open(path, 'rb') as f:
+            head = f.read(16)
+        kind = _GZ_KIND[path] = bool(len(head) == 16 and head[:2] == b'\x1f\x8b' and head[3] & 4
+                                     and head[12:14] == b'MX')
+    return kind
+
+
+def _gz_member(f, off):
+    """(decompressed bytes, offset of the next member) for the member at off; (None, off) at the end."""
+    f.seek(off)
+    head = f.read(20)
+    if len(head) < 20:
+        return None, off
+    size = struct.unpack('<I', head[16:20])[0]
+    return zlib.decompress(head + f.read(size - 20), 31), off + size
+
+
+def _gz_cached(path, off):
+    k = (path, off)
+    data = _GZ_CACHE.get(k)
+    if data is None:
+        with open(path, 'rb') as f:
+            data = _gz_member(f, off)[0]
+        _GZ_CACHE[k] = data
+        if len(_GZ_CACHE) > _GZ_CACHE_MAX:
+            _GZ_CACHE.popitem(last=False)
+    else:
+        _GZ_CACHE.move_to_end(k)
+    return data
 
 
 def get_record_null(mdict_file, key, pos, size, encoding, is_mdd):
@@ -51,6 +97,9 @@ def get_record_null(mdict_file, key, pos, size, encoding, is_mdd):
                 conn.close()
         else:
             assert size > 1, key
+            if is_gz_blocks(mdict_file):
+                off, intra = divmod(pos, 1 << _GZ_SHIFT)
+                return _gz_cached(mdict_file, off)[intra:intra + size - 1] + b'\0'
             with open(mdict_file, 'rb') as f:
                 f.seek(pos)
                 record_null = f.read(size - 1)
@@ -458,6 +507,46 @@ def pack_mdd_db(source, callback=None):
     return dictionary
 
 
+def _scan_mdx_lines(f, source, base, count, dictionary, encoding, null_length, callback, keys):
+    """Index the records of one text stream; each pos is base + the offset in f. Returns the line count."""
+    key = None
+    pos = 0
+    offset = 0
+    line = f.readline()
+    while line:
+        count += 1
+        line = line.strip()
+        if not line:
+            if not key:
+                raise ValueError('Error at line %s: %s' % (count, source))
+            line = f.readline()
+            continue
+        if line == b'</>':
+            if not key or offset == pos:
+                raise ValueError('Error at line %s: %s' % (count, source))
+            # calculate content length including \r\n.
+            # readline will filter \r\n
+            size = offset - pos + null_length
+            key = key.decode(encoding)
+            if not keys or key in keys:
+                dictionary.append({
+                    'key': key,
+                    'pos': base + pos,
+                    'path': source,
+                    'size': size,
+                })
+            key = None
+            callback and callback(1)
+        elif not key:
+            key = line
+            pos = f.tell()
+        else:
+            offset = f.tell()
+
+        line = f.readline()
+    return count
+
+
 def pack_mdx_txt(source, encoding='UTF-8', callback=None, keys=None):
     """return LIST data."""
     dictionary = []
@@ -468,43 +557,19 @@ def pack_mdx_txt(source, encoding='UTF-8', callback=None, keys=None):
     else:
         sources.extend([os.path.join(source, f) for f in os.listdir(source) if f.endswith('.txt')])
     for source in sources:
-        with open(source, 'rb') as f:
-            key = None
-            pos = 0
-            offset = 0
-            count = 0
-            line = f.readline()
-            while line:
-                count += 1
-                line = line.strip()
-                if not line:
-                    if not key:
-                        raise ValueError('Error at line %s: %s' % (count, source))
-                    line = f.readline()
-                    continue
-                if line == b'</>':
-                    if not key or offset == pos:
-                        raise ValueError('Error at line %s: %s' % (count, source))
-                    # calculate content length including \r\n.
-                    # readline will filter \r\n
-                    size = offset - pos + null_length
-                    key = key.decode(encoding)
-                    if not keys or key in keys:
-                        dictionary.append({
-                            'key': key,
-                            'pos': pos,
-                            'path': source,
-                            'size': size,
-                        })
-                    key = None
-                    callback and callback(1)
-                elif not key:
-                    key = line
-                    pos = f.tell()
-                else:
-                    offset = f.tell()
-
-                line = f.readline()
+        if is_gz_blocks(source):
+            with open(source, 'rb') as gz:
+                off, count = 0, 0
+                while True:
+                    data, nxt = _gz_member(gz, off)
+                    if data is None:
+                        break
+                    count = _scan_mdx_lines(io.BytesIO(data), source, off << _GZ_SHIFT, count, dictionary,
+                                            encoding, null_length, callback, keys)
+                    off = nxt
+        else:
+            with open(source, 'rb') as f:
+                _scan_mdx_lines(f, source, 0, 0, dictionary, encoding, null_length, callback, keys)
     return dictionary
 
 
