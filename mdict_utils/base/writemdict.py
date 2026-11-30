@@ -28,6 +28,11 @@ Simple usage example:
 from __future__ import unicode_literals
 
 import struct, operator, sys, datetime, deflate
+import os
+
+# zlib level for record and key blocks (libdeflate: 1-12, 12 the smallest; the format and decoding are the same).
+# MDICT_ZLEVEL is read by every packer process; unset keeps libdeflate's default (6).
+_ZLEVEL = int(os.environ.get('MDICT_ZLEVEL') or 0)
 
 from .ripemd128 import ripemd128
 # from cgi import escape
@@ -50,7 +55,7 @@ def _mdx_compress(data, compression_type=2):
 	if compression_type == 0: #no compression
 		return header + data
 	elif compression_type == 2:
-		return header + deflate.zlib_compress(data)
+		return header + (deflate.zlib_compress(data, _ZLEVEL) if _ZLEVEL else deflate.zlib_compress(data))
 	elif compression_type == 1:
 		if HAVE_LZO:
 			return header + lzo.compress(data)[5:] #python-lzo adds a 5-byte header.
