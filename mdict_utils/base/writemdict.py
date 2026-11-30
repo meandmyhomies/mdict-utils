@@ -30,9 +30,10 @@ from __future__ import unicode_literals
 import struct, operator, sys, datetime, deflate
 import os
 
-# zlib level for record and key blocks (libdeflate: 1-12, 12 the smallest; the format and decoding are the same).
-# MDICT_ZLEVEL is read by every packer process; unset keeps libdeflate's default (6).
-_ZLEVEL = int(os.environ.get('MDICT_ZLEVEL') or 0)
+# zlib level for record and key blocks (libdeflate: 1-12, 12 the smallest; the format and decoding are the same,
+# only packing takes longer). Default 12: a dictionary is packed once and read many times.
+# MDICT_ZLEVEL (read by every packer process) overrides it, e.g. MDICT_ZLEVEL=6 for a quick test pack.
+_ZLEVEL = int(os.environ.get('MDICT_ZLEVEL') or 12)
 
 from .ripemd128 import ripemd128
 # from cgi import escape
