@@ -269,7 +269,9 @@ class MDictWriter(MDictWriterBase):
         outfile.write(struct.pack(record_format, 0, 0, 0, 0))
         outfile.write((struct.pack(index_format, 0, 0)) * len(self._record_blocks))
 
-        workers = round(0.7*os.cpu_count())
+        # Every logical core: packing is CPU-bound compression (zlib level 12 above all), usually left to run
+        # unattended. MDICT_WORKERS sets another count, e.g. to keep the machine responsive during a pack.
+        workers = int(os.environ.get('MDICT_WORKERS') or 0) or os.cpu_count() or 1
         tasks = (
             (b._offset_table, self._compression_type, self._version)
             for b in self._record_blocks
